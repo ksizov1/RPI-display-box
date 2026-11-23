@@ -1104,10 +1104,16 @@
     rows += '<div class="whl-row' + (whlSel === WHL_CENTRE_ROW ? " sel" : "") + '">' +
             '<span class="role">Centre</span>' +
             '<span class="code">' +
-              ((whl.centre === null || whl.centre === undefined) ? "auto" : esc(String(whl.centre))) +
+              (whl.centre_hw ? "wheelbase"
+                : (whl.centre === null || whl.centre === undefined) ? "auto" : esc(String(whl.centre))) +
             '</span>' +
             '<span class="act">' + offTxt +
-              (whlSel === WHL_CENTRE_ROW ? " — hands OFF, Enter to set (R resets)" : "") +
+              // A base that can be re-zeroed (Moza) is re-zeroed in its own
+              // memory, so the operator HOLDS the rim straight — the opposite
+              // of the hands-off capture a sprung wheel wants.
+              (whlSel !== WHL_CENTRE_ROW ? ""
+                : whl.centre_hw ? " — HOLD the wheel straight, Enter to set"
+                : " — hands OFF, Enter to set (R resets)") +
             '</span></div>';
 
     // Spring-to-centre strength. The G920 has no centring of its own, so at 0%
@@ -1157,6 +1163,27 @@
 
   function whlEnter() {
     if (!whl.present) return;
+    if (whlSel === WHL_CENTRE_ROW && whl.centre_hw) {
+      // The wheel service talks to the base over serial and that takes a second
+      // or two, so the POST only queues it. The outcome arrives in the status
+      // file; wait for an entry newer than this keypress rather than assuming.
+      var before = (whl.centre_hw_result && whl.centre_hw_result.at) || 0;
+      var tries = 0;
+      whlMsg("Calibrating the wheelbase — keep holding the wheel straight…");
+      whlPost({ action: "centre" }).then(function check() {
+        var r = whl.centre_hw_result;
+        if (r && r.at > before) {
+          whlMsg(r.ok ? "Wheelbase centre set. It is stored in the wheel — nothing to save."
+                      : "The wheelbase did not accept the calibration. Try again.",
+                 r.ok ? "#1a7f37" : "#c1121f");
+        } else if (++tries > 80) {
+          whlMsg("No answer from the wheel service.", "#c1121f");
+        } else {
+          setTimeout(check, 100);
+        }
+      });
+      return;
+    }
     if (whlSel === WHL_CENTRE_ROW) {
       whlPost({ action: "centre" }).then(function (res) {
         whlMsg(res.ok ? "Centre set to the wheel's current position. Press S to save."
@@ -1216,7 +1243,7 @@
       });
       e.preventDefault();
     }
-    else if ((e.key === "r" || e.key === "R") && whlSel === WHL_CENTRE_ROW) {
+    else if ((e.key === "r" || e.key === "R") && whlSel === WHL_CENTRE_ROW && !whl.centre_hw) {
       whlPost({ action: "centre_reset" }).then(function () {
         whlMsg("Centre reset to the axis midpoint."); loadWheel();
       });

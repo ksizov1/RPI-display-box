@@ -98,6 +98,9 @@ WHEEL_PORT = int(CONF.get("WHEEL_PORT", "5010"))
 TX_HZ = int(CONF.get("WHEEL_TX_HZ", "90"))
 DEFAULT_RANGE_DEG = int(CONF.get("WHEEL_DEFAULT_RANGE_DEG", "900"))
 DEFAULT_AUTOCENTER_PCT = int(CONF.get("WHEEL_AUTOCENTER_PCT", "50"))
+# Only for a wheel centred by an uploaded spring effect; see Wheel._apply_spring.
+SPRING_DAMPER_PCT = max(0, min(100, int(CONF.get("WHEEL_DAMPER_PCT", "100"))))
+SPRING_FRICTION_PCT = max(0, min(100, int(CONF.get("WHEEL_FRICTION_PCT", "50"))))
 KEYS_ENABLED = CONF.get("KEYS_ENABLED", "1") not in ("0", "false", "no")
 KEYS_REPEAT_HZ = int(CONF.get("KEYS_REPEAT_HZ", "10"))
 SENSORS_ENABLED = CONF.get("SENSORS_ENABLED", "1") not in ("0", "false", "no")
@@ -386,6 +389,18 @@ EV_FF = 0x15
 FF_GAIN = 0x60
 FF_AUTOCENTER = 0x61
 FF_MAX = 0x7F
+# The fallback for a wheel that implements force feedback but NOT FF_AUTOCENTER:
+# a spring effect about the centre, uploaded and left playing. That is every
+# wheel on the kernel's generic USB PID driver whose descriptor does not offer
+# the one autocentre method that driver knows — it logs "device has unknown
+# autocenter control method" and then DROPS an FF_AUTOCENTER write without an
+# error. Measured on a Moza R3 (346e:0005): EV_FF present, FF_SPRING present,
+# FF_AUTOCENTER absent, and this service logging "autocenter set to 50%" over a
+# wheel that stayed exactly where it was left.
+FF_SPRING = 0x53
+FF_FRICTION = 0x54
+FF_DAMPER = 0x55
+FF_DIR_X = 0x4000                         # effect acts along the steering axis
 ABS_MAX = 0x3F
 ABS_MT_SLOT = 0x2F                        # presence => touchscreen, not a wheel
 
@@ -393,6 +408,15 @@ ABS_MT_SLOT = 0x2F                        # presence => touchscreen, not a wheel
 INPUT_EVENT = struct.Struct("=qqHHi")
 # struct input_absinfo: s32 value, min, max, fuzz, flat, resolution
 ABSINFO = struct.Struct("=iiiiii")
+# struct ff_effect on 64-bit, 48 bytes, laid out for a CONDITION effect:
+#   u16 type | s16 id | u16 direction | trigger{u16 button, u16 interval}
+#   replay{u16 length, u16 delay} | 2 pad (the union holds a pointer, so it is
+#   8-aligned) | ff_condition_effect[2], each
+#     u16 right_saturation, left_saturation | s16 right_coeff, left_coeff
+#     u16 deadband | s16 center
+#   | 8 pad (the union is as large as its biggest member, the periodic effect)
+FF_EFFECT = struct.Struct("=HhHHHHH2x" + "HHhhHh" * 2 + "8x")
+EVIOCSFF = (1 << 30) | (FF_EFFECT.size << 16) | (ord("E") << 8) | 0x80
 
 ABS_NAMES = {
     0x00: "ABS_X", 0x01: "ABS_Y", 0x02: "ABS_Z",
@@ -439,6 +463,16 @@ def dev_has_ff(fd):
     except OSError:
         return False
     return _bitmask_has(ev_mask, EV_FF)
+
+
+def dev_ff_bits(fd):
+    """The set of FF_* codes the device implements. Empty if it has none."""
+    mask = bytearray(FF_MAX // 8 + 1)
+    try:
+        fcntl.ioctl(fd, EVIOCGBIT(EV_FF, len(mask)), mask)
+    except OSError:
+        return set()
+    return {b for b in range(FF_MAX + 1) if _bitmask_has(mask, b)}
 
 
 def dev_abs_axes(fd):
@@ -492,6 +526,125 @@ def sysfs_range_path(event_name):
         if os.path.isfile(candidate):
             return candidate
     return None
+
+
+# ── Moza base: hardware centre calibration ───────────────────────────────────
+# A Moza wheelbase keeps its own idea of dead ahead in flash, and units arrive
+# with it set anywhere: the R3 this was written against (346e:0005) rested 153
+# degrees off the middle of its axis out of the box. A software centre cannot
+# repair an offset that size — norm_symmetric scales each side to full lock
+# separately, so one side would steer twice as fast as the other, and the base's
+# own end stops would still sit lopsided. The base has to be re-zeroed itself.
+#
+# It takes that command on the CDC-ACM serial port it enumerates NEXT TO its HID
+# interface (same USB device, another interface), not over HID. The frame format
+# and the command are from the open-source Boxflat project's serial.yml, and
+# were then MEASURED on the R3 — the rim held straight at raw 21520, the frame
+# below sent, the axis read 32767 and stayed there across a power cycle:
+#
+#   7e | len | group | device | command id.. | payload.. | checksum
+#   len      = command id bytes + payload bytes
+#   checksum = (13 + every preceding byte) mod 256
+#   a reply repeats the frame with group | 0x80 and the device nibbles swapped
+#
+#   calibrate centre: group 42, device 19 (base), id 1, payload u16 BE 1
+#   read state:       group 43, device 19,        id 1  — used only to wake the
+#                     link: the first frame after opening the port was observed
+#                     to be DROPPED with no reply, so a harmless read goes first
+#                     and the calibration is only sent once the base is talking.
+MOZA_VENDOR = "346e"
+MOZA_START = 0x7E
+MOZA_MAGIC = 13
+MOZA_DEV_BASE = 19
+MOZA_GROUP_CALIBRATE = 42
+MOZA_GROUP_STATE = 43
+
+
+def moza_frame(group, cmd_id, payload):
+    body = bytes([MOZA_START, 1 + len(payload), group, MOZA_DEV_BASE, cmd_id])
+    body += bytes(payload)
+    return body + bytes([(MOZA_MAGIC + sum(body)) % 256])
+
+
+def moza_serial_port(event_name):
+    """The /dev/ttyACM* that belongs to the same USB device as this input node,
+    if that device is a Moza. None for every other wheel.
+
+    Found by walking sysfs up to the USB device and back down to its tty, never
+    by assuming ttyACM0: the Drive Square sensor boxes are CDC-ACM too, and a
+    centre-calibration frame must not be written at one of those."""
+    path = os.path.realpath(os.path.join("/sys/class/input", event_name))
+    for _ in range(8):
+        path = os.path.dirname(path)
+        if not path.startswith("/sys/devices"):
+            return None
+        try:
+            with open(os.path.join(path, "idVendor")) as fh:
+                vendor = fh.read().strip().lower()
+        except OSError:
+            continue
+        if vendor != MOZA_VENDOR:
+            return None
+        try:
+            for iface in sorted(os.listdir(path)):
+                tty_dir = os.path.join(path, iface, "tty")
+                if os.path.isdir(tty_dir):
+                    for tty in sorted(os.listdir(tty_dir)):
+                        return os.path.join("/dev", tty)
+        except OSError:
+            pass
+        return None
+    return None
+
+
+def moza_calibrate_centre(port):
+    """Tell the base that its current position is dead ahead. True only when the
+    base ACKNOWLEDGED it — an unanswered write is reported as a failure, because
+    the one thing worse than no centre button is one that says it worked."""
+    import termios                        # Linux only; keep --dump importable
+
+    def exchange(fd, group, cmd_id, payload, wait):
+        frame = moza_frame(group, cmd_id, payload)
+        want = bytes([MOZA_START, frame[1], group | 0x80])
+        termios.tcflush(fd, termios.TCIFLUSH)
+        os.write(fd, frame)
+        seen = b""
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([fd], [], [], 0.05)
+            if ready:
+                seen += os.read(fd, 256)
+                if want in seen:
+                    return True
+        return False
+
+    try:
+        fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    except OSError as e:
+        log("moza: could not open %s: %s" % (port, e))
+        return False
+    try:
+        attrs = termios.tcgetattr(fd)
+        attrs[0] = attrs[1] = attrs[3] = 0                 # raw: no translation
+        attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+        attrs[4] = attrs[5] = termios.B115200
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+        for _ in range(4):
+            if exchange(fd, MOZA_GROUP_STATE, 1, (0, 0), 0.4):
+                break
+        else:
+            log("moza: base on %s is not answering" % port)
+            return False
+        for _ in range(3):
+            if exchange(fd, MOZA_GROUP_CALIBRATE, 1, (0, 1), 1.0):
+                return True
+        log("moza: base on %s did not acknowledge the calibration" % port)
+        return False
+    except (OSError, termios.error) as e:
+        log("moza: calibration on %s failed: %s" % (port, e))
+        return False
+    finally:
+        os.close(fd)
 
 
 # ── Device profiles ──────────────────────────────────────────────────────────
@@ -836,6 +989,8 @@ STATE = {
     "steer_raw": None,        # live raw steering, so the UI can show the offset
     "autocenter": DEFAULT_AUTOCENTER_PCT,   # spring-to-centre strength, 0-100%
     "ff_available": False,    # False when the device could not be opened O_RDWR
+    "centre_hw": False,       # the Centre row re-zeroes the wheelbase itself
+    "centre_hw_result": None,  # {"ok", "at"} of the last such calibration
     "caps": 0,                # CAP_* word for the attached device, 0 when none
     "axes": {},               # code -> {"value": norm, "excursion": float, "raw": int}
     "subscriber": None,
@@ -988,6 +1143,22 @@ class Wheel:
         # "autocentre available" until a Doyo/ShanWan wheel — which opens
         # perfectly well and supports no effects whatever — showed the claim up.
         self.ff_available = writable and dev_has_ff(fd)
+        # HOW centring is done, decided once. FF_AUTOCENTER where the driver
+        # offers it (the Logitechs); otherwise a spring effect we upload
+        # ourselves; otherwise nothing — and then ff_available is withdrawn, so
+        # the box stops claiming a centring strength it cannot apply.
+        ff_bits = dev_ff_bits(fd) if self.ff_available else set()
+        self.ff_native_autocenter = FF_AUTOCENTER in ff_bits
+        self.ff_spring = not self.ff_native_autocenter and FF_SPRING in ff_bits
+        if not (self.ff_native_autocenter or self.ff_spring):
+            self.ff_available = False
+        self.spring_id = -1             # kernel effect id once uploaded
+        # What settles the spring; each only if the device implements it.
+        self.ff_settle = {t: -1 for t in (FF_DAMPER, FF_FRICTION) if t in ff_bits}
+        # Set when the wheel's own centre can be re-zeroed in hardware (a Moza
+        # base). The setup screen's Centre row then does that instead of
+        # capturing a software offset.
+        self.hw_centre_port = moza_serial_port(event_name)
         # Resolved once, here, rather than per packet: sysfs_range_path() walks
         # the device tree, and the answer cannot change while the device is open.
         self.range_settable = sysfs_range_path(event_name) is not None
@@ -1075,6 +1246,8 @@ class Wheel:
             # Full gain first, so the autocenter percentage is absolute rather
             # than a fraction of some previously-set gain.
             os.write(self.fd, INPUT_EVENT.pack(0, 0, EV_FF, FF_GAIN, 0xFFFF))
+            if self.ff_spring:
+                return self._apply_spring()
             os.write(self.fd, INPUT_EVENT.pack(
                 0, 0, EV_FF, FF_AUTOCENTER,
                 int(0xFFFF * self.autocenter_pct / 100.0)))
@@ -1083,6 +1256,74 @@ class Wheel:
         except OSError as e:
             log("could not set autocenter: %s" % e)
             return False
+
+    def _apply_spring(self):
+        """Centring as an uploaded FF_SPRING effect. May raise OSError.
+
+        The percentage scales the spring COEFFICIENT, which is what
+        FF_AUTOCENTER means on the drivers that have it, so 50% is the same
+        kind of quantity on either path. Saturation stays at full: the spring
+        gets stiffer with the setting, not weaker at the ends.
+
+        The spring pulls to the captured centre when there is one. It has to:
+        a wheel whose rest position is off the axis midpoint would otherwise be
+        driven away from dead ahead by the very thing meant to hold it there.
+        So this is re-applied whenever the centre is captured or reset.
+        """
+        if self.autocenter_pct <= 0:
+            for eid in [self.spring_id] + list(self.ff_settle.values()):
+                if eid >= 0:
+                    os.write(self.fd, INPUT_EVENT.pack(0, 0, EV_FF, eid, 0))
+            log("autocenter off")
+            return True
+        centre = 0
+        code = self.role_code("steer")
+        if self.centre is not None and code in self.axes:
+            lo, hi = self.axes[code]["min"], self.axes[code]["max"]
+            half = (hi - lo) / 2.0
+            if half > 0:
+                c = (self.centre - (hi + lo) / 2.0) / half
+                centre = int(round(max(-1.0, min(1.0, c)) * 0x7FFF))
+        self.spring_id = self._play_condition(
+            FF_SPRING, self.spring_id, self.autocenter_pct, centre)
+        # A bare spring on a direct-drive base is exactly that: released from
+        # 45 degrees, the R3 overshot centre by 20 and crossed it three times.
+        # A damper and some friction, played alongside, are what make it settle.
+        # MEASURED on that wheel at 50% spring, same release:
+        #   nothing                     20 deg overshoot, 3 crossings
+        #   damper 100%                 13 deg, 2
+        #   damper 100% + friction 50%   9 deg, 1      <- the defaults
+        #   damper 100% + friction 100%  5 deg, 1  (heavier rim; and friction
+        #                               this strong can park it ~2 deg off)
+        # The damper is already at its ceiling there, so beyond this the lever
+        # is a SOFTER SPRING: at 20% the same release overshoots under 1 deg.
+        # Best effort — a device that refuses one still has its spring.
+        for ftype, pct in ((FF_DAMPER, SPRING_DAMPER_PCT),
+                           (FF_FRICTION, SPRING_FRICTION_PCT)):
+            if ftype in self.ff_settle:
+                try:
+                    self.ff_settle[ftype] = self._play_condition(
+                        ftype, self.ff_settle[ftype], pct, 0)
+                except OSError as e:
+                    log("could not set settling effect 0x%02x: %s" % (ftype, e))
+        log("autocenter set to %d%% (spring effect, centre %+d)"
+            % (self.autocenter_pct, centre))
+        return True
+
+    def _play_condition(self, ftype, effect_id, pct, centre):
+        """Upload (or update) one condition effect and start it. Returns its id.
+
+        id -1 asks the kernel for a new effect and it writes the id back into
+        the buffer; after that the same id UPDATES the effect in place, so a
+        strength change never stacks a second spring on the first."""
+        coeff = int(0x7FFF * pct / 100.0)
+        cond = (0xFFFF, 0xFFFF, coeff, coeff, 0, centre)
+        buf = bytearray(FF_EFFECT.pack(ftype, effect_id, FF_DIR_X,
+                                       0, 0, 0, 0, *(cond + (0,) * 6)))
+        fcntl.ioctl(self.fd, EVIOCSFF, buf)
+        effect_id = struct.unpack_from("=h", buf, 2)[0]
+        os.write(self.fd, INPUT_EVENT.pack(0, 0, EV_FF, effect_id, 1))
+        return effect_id
 
     def role_code(self, role):
         m = self.mapping.get(role) if self.mapping else None
@@ -1717,6 +1958,7 @@ def publish_wheel(wheel):
         STATE["steer_raw"] = steer_raw
         STATE["autocenter"] = wheel.autocenter_pct
         STATE["ff_available"] = wheel.ff_available
+        STATE["centre_hw"] = bool(wheel.hw_centre_port)
         STATE["caps"] = wheel.capabilities()
 
 
@@ -1785,14 +2027,33 @@ def main():
             # Take the wheel's current position as dead ahead. Only meaningful
             # with hands off, so the UI says so.
             code = wheel.role_code("steer")
-            if code is not None and code in wheel.axes:
+            if wheel.hw_centre_port:
+                # A base that can be re-zeroed is re-zeroed: the fix lands in
+                # the hardware, survives a power cycle, and leaves both locks
+                # symmetric. Any software centre is dropped with it — it was
+                # measured against the old zero and would now be an error.
+                ok = moza_calibrate_centre(wheel.hw_centre_port)
+                if ok:
+                    wheel.centre = None
+                    wheel.mapping.pop("centre", None)
+                    log("centre calibrated in the wheelbase via %s"
+                        % wheel.hw_centre_port)
+                    if wheel.ff_spring:
+                        wheel.apply_autocenter()
+                with LOCK:
+                    STATE["centre_hw_result"] = {"ok": ok, "at": time.time()}
+            elif code is not None and code in wheel.axes:
                 wheel.centre = wheel.raw[code]
                 wheel.mapping["centre"] = wheel.centre
                 log("centre captured at raw %d" % wheel.centre)
+                if wheel.ff_spring:
+                    wheel.apply_autocenter()     # the spring follows the centre
         elif action == "centre_reset":
             wheel.centre = None
             wheel.mapping.pop("centre", None)
             log("centre reset to the axis midpoint")
+            if wheel.ff_spring:
+                wheel.apply_autocenter()
         elif action == "autocenter":
             pct = int(cmd.get("pct", DEFAULT_AUTOCENTER_PCT))
             wheel.apply_autocenter(pct)

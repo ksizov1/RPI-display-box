@@ -235,6 +235,7 @@ rotation range where the device supports one, and streams.
 | Logitech **G920** | none — built-in profile, 900°, force-feedback centring |
 | **Doyo L820** | none — built-in profile, 270°. Enumerates as `shanwan Android GamePad` (its board is ShanWan's, USB `2563:0526`), so do not look for "Doyo" anywhere on the box |
 | Logitech **G29** | axes must be mapped once, on screen — same driver family as the G920, but its pedal axis order has never been measured here and a wrong profile is worse than none |
+| Moza **R3** | axes mapped once, on screen (steer `ABS_X`, gas `ABS_Z`, brake `ABS_RZ` on the unit measured). Enumerates as `Gudsen R3 Racing Wheel and Pedals` (USB `346e:0005`) and **must be switched on at the back** before it appears at all. Centring is a spring effect the box uploads, since the kernel's autocentre command does not reach it. Units ship with the wheelbase's own centre set anywhere: on the Centre row, hold the rim straight and press Enter — that re-zeroes the base itself and survives a power cycle |
 | anything else | axes mapped once, on screen (below), then saved and recognised automatically |
 
 ## How it works
