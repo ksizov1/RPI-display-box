@@ -53,6 +53,7 @@ import fcntl
 import json
 import os
 import select
+import signal
 import socket
 import struct
 import sys
@@ -558,6 +559,20 @@ MOZA_MAGIC = 13
 MOZA_DEV_BASE = 19
 MOZA_GROUP_CALIBRATE = 42
 MOZA_GROUP_STATE = 43
+MOZA_GROUP_READ = 40                      # base settings, as Pit House shows them
+MOZA_GROUP_WRITE = 41
+
+# Hands-off protection, base setting 13 (Boxflat's serial.yml; Pit House's switch
+# of the same name). MEASURED 2026-12-26 on the R3 with the spring + damper +
+# friction this box plays: protection ON = a buzz in the rim through the first
+# ~45 degrees off centre whenever it is turned or held, at any spring strength,
+# here and on Windows and Linux PCs alike (the setting lives in the base and
+# travels with it; Moza Pit House had switched it on). Protection OFF = smooth,
+# and the rim settles cleanly. Ruled out one at a time on the same unit: natural
+# inertia, the base's own spring/damper/friction, the FFB equalizer, the game
+# spring gain, road sensitivity. So while this box centres a Moza the protection
+# is off, and the value found is put back when the service stops.
+MOZA_SETTING_PROTECTION = 13
 
 
 def moza_frame(group, cmd_id, payload):
@@ -597,32 +612,39 @@ def moza_serial_port(event_name):
     return None
 
 
-def moza_calibrate_centre(port):
-    """Tell the base that its current position is dead ahead. True only when the
-    base ACKNOWLEDGED it — an unanswered write is reported as a failure, because
-    the one thing worse than no centre button is one that says it worked."""
+def moza_exchange(fd, group, cmd_id, payload, wait, same_cmd=False):
+    """Send one frame; return the reply's value bytes, or None if the base did
+    not answer. same_cmd also requires the reply's command id to match (reads,
+    where replies to other requests can be in the buffer)."""
     import termios                        # Linux only; keep --dump importable
+    frame = moza_frame(group, cmd_id, payload)
+    head = bytes([MOZA_START, frame[1], group | 0x80])
+    n = frame[1] - 1                      # value bytes after the command id
+    termios.tcflush(fd, termios.TCIFLUSH)
+    os.write(fd, frame)
+    seen = b""
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([fd], [], [], 0.05)
+        if ready:
+            seen += os.read(fd, 256)
+        at = seen.find(head)
+        while at >= 0 and len(seen) >= at + 5 + n:
+            if not same_cmd or seen[at + 4] == cmd_id:
+                return seen[at + 5:at + 5 + n]
+            at = seen.find(head, at + 1)
+    return None
 
-    def exchange(fd, group, cmd_id, payload, wait):
-        frame = moza_frame(group, cmd_id, payload)
-        want = bytes([MOZA_START, frame[1], group | 0x80])
-        termios.tcflush(fd, termios.TCIFLUSH)
-        os.write(fd, frame)
-        seen = b""
-        deadline = time.monotonic() + wait
-        while time.monotonic() < deadline:
-            ready, _, _ = select.select([fd], [], [], 0.05)
-            if ready:
-                seen += os.read(fd, 256)
-                if want in seen:
-                    return True
-        return False
 
+def moza_link(port):
+    """Open the base's serial port raw at 115200 and wake the link. Returns the
+    fd, or None (logged) if it cannot be opened or the base does not answer."""
+    import termios                        # Linux only; keep --dump importable
     try:
         fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
     except OSError as e:
         log("moza: could not open %s: %s" % (port, e))
-        return False
+        return None
     try:
         attrs = termios.tcgetattr(fd)
         attrs[0] = attrs[1] = attrs[3] = 0                 # raw: no translation
@@ -630,19 +652,67 @@ def moza_calibrate_centre(port):
         attrs[4] = attrs[5] = termios.B115200
         termios.tcsetattr(fd, termios.TCSANOW, attrs)
         for _ in range(4):
-            if exchange(fd, MOZA_GROUP_STATE, 1, (0, 0), 0.4):
-                break
-        else:
-            log("moza: base on %s is not answering" % port)
-            return False
+            if moza_exchange(fd, MOZA_GROUP_STATE, 1, (0, 0), 0.4) is not None:
+                return fd
+        log("moza: base on %s is not answering" % port)
+    except (OSError, termios.error) as e:
+        log("moza: serial setup on %s failed: %s" % (port, e))
+    os.close(fd)
+    return None
+
+
+def moza_calibrate_centre(port):
+    """Tell the base that its current position is dead ahead. True only when the
+    base ACKNOWLEDGED it — an unanswered write is reported as a failure, because
+    the one thing worse than no centre button is one that says it worked."""
+    import termios                        # Linux only; keep --dump importable
+    fd = moza_link(port)
+    if fd is None:
+        return False
+    try:
         for _ in range(3):
-            if exchange(fd, MOZA_GROUP_CALIBRATE, 1, (0, 1), 1.0):
+            if moza_exchange(fd, MOZA_GROUP_CALIBRATE, 1, (0, 1), 1.0) is not None:
                 return True
         log("moza: base on %s did not acknowledge the calibration" % port)
         return False
     except (OSError, termios.error) as e:
         log("moza: calibration on %s failed: %s" % (port, e))
         return False
+    finally:
+        os.close(fd)
+
+
+def moza_read_setting(fd, setting):
+    for _ in range(3):
+        r = moza_exchange(fd, MOZA_GROUP_READ, setting, (0, 0), 0.4, same_cmd=True)
+        if r is not None and len(r) == 2:
+            return (r[0] << 8) | r[1]
+    return -1
+
+
+def moza_set_protection(port, value):
+    """Set the base's hands-off protection; return what it was, or -1 (logged).
+    Written and then read back: the read is the confirmation."""
+    import termios                        # Linux only; keep --dump importable
+    fd = moza_link(port)
+    if fd is None:
+        return -1
+    try:
+        was = moza_read_setting(fd, MOZA_SETTING_PROTECTION)
+        if was < 0:
+            log("moza: base on %s did not report its hands-off protection" % port)
+            return -1
+        if value != was:
+            moza_exchange(fd, MOZA_GROUP_WRITE, MOZA_SETTING_PROTECTION,
+                          (value >> 8, value & 0xFF), 0.3)
+            if moza_read_setting(fd, MOZA_SETTING_PROTECTION) != value:
+                log("moza: base on %s did not take hands-off protection %d"
+                    % (port, value))
+                return -1
+        return was
+    except (OSError, termios.error) as e:
+        log("moza: hands-off protection on %s failed: %s" % (port, e))
+        return -1
     finally:
         os.close(fd)
 
@@ -1159,6 +1229,9 @@ class Wheel:
         # base). The setup screen's Centre row then does that instead of
         # capturing a software offset.
         self.hw_centre_port = moza_serial_port(event_name)
+        # The base's hands-off protection as found, while this box holds it off
+        # (see MOZA_SETTING_PROTECTION); None when untouched.
+        self.protection_was = None
         # Resolved once, here, rather than per packet: sysfs_range_path() walks
         # the device tree, and the answer cannot change while the device is open.
         self.range_settable = sysfs_range_path(event_name) is not None
@@ -1206,6 +1279,26 @@ class Wheel:
             os.close(self.fd)
         except OSError:
             pass
+
+    def hold_protection_off(self):
+        """A Moza centred by our spring: switch its hands-off protection off."""
+        if not (self.hw_centre_port and self.ff_spring):
+            return
+        was = moza_set_protection(self.hw_centre_port, 0)
+        if was > 0:
+            self.protection_was = was
+            log("moza: hands-off protection off while centring (was %d)" % was)
+        elif was == 0:
+            log("moza: hands-off protection already off")
+
+    def restore_protection(self):
+        """Put the hands-off protection back as found. Only possible while the
+        base is still attached: a wheel that was unplugged keeps it off."""
+        if self.protection_was is None:
+            return
+        if moza_set_protection(self.hw_centre_port, self.protection_was) >= 0:
+            log("moza: hands-off protection restored to %d" % self.protection_was)
+        self.protection_was = None
 
     def apply_range(self, deg):
         """Write the rotation range to sysfs. Non-fatal if unsupported."""
@@ -1471,6 +1564,7 @@ def open_wheel():
     # Applied whether or not the axes are mapped: centring is a property of the
     # wheel, not of whether we know which axis is the throttle.
     wheel.apply_autocenter()
+    wheel.hold_protection_off()
     return wheel
 
 
@@ -1962,8 +2056,16 @@ def publish_wheel(wheel):
         STATE["caps"] = wheel.capabilities()
 
 
+def _stop_on_sigterm(signum, frame):
+    # systemd stops the service with SIGTERM; turn it into the same clean exit as
+    # Ctrl-C so the finally in main() runs (it gives the Moza its protection back).
+    raise KeyboardInterrupt
+
+
 def main():
     global RUNNING
+
+    signal.signal(signal.SIGTERM, _stop_on_sigterm)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -2124,6 +2226,7 @@ def main():
     finally:
         RUNNING = False
         if current["wheel"]:
+            current["wheel"].restore_protection()
             current["wheel"].close()
         if SENSORS[0]:
             SENSORS[0].close()
